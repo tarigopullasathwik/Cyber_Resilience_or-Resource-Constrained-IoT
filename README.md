@@ -103,8 +103,8 @@ FastAPI application (backend/main.py)
 
 - **Frontend:** React 18, Vite 5, Tailwind CSS 3, Recharts, lucide-react, React Router.
 - **Backend:** Python 3.12, FastAPI, Uvicorn, pandas, NumPy, scikit-learn, joblib, psutil, ReportLab.
-- **Storage:** stdlib `sqlite3`; files on local disk. In production, SQLite and artifacts need a persistent volume.
-- **Deployment:** FastAPI can serve `frontend/dist` for a single-origin deployment. Vercel serves the frontend; Render/Railway/Fly can host the API.
+- **Storage:** stdlib `sqlite3`; files on local disk. On Render's free plan this disk is ephemeral, so uploads, models and reports reset when the service restarts. Attach a paid persistent disk (or accept the reset) for durable state.
+- **Deployment:** a single Render web service builds the React app and serves it from FastAPI, so the UI, REST API and WebSockets share one origin. See [Deploy on Render](#deploy-on-render).
 
 The SPA is mounted only when `frontend/dist` exists. Unknown non-API paths fall back to `index.html`, so client-side routes work after a refresh.
 
@@ -128,12 +128,12 @@ source .venv/Scripts/activate        # Windows Git Bash
 # source .venv/bin/activate          # macOS / Linux
 # .\.venv\Scripts\Activate.ps1       # Windows PowerShell
 
-pip install -r requirements-api.txt
+pip install -r requirements-dev.txt
 uvicorn backend.main:app --reload --port 8000
 ```
 
 - API: `http://localhost:8000/api/health`
-- Swagger: `http://localhost:8000/api/docs`
+- Swagger: `http://localhost:8000/docs`
 - On first start the backend creates `data/edgeguard/` and the SQLite schema.
 
 The app reads configuration from the process environment. `.env` is **not** auto-loaded. Either export variables in your shell or set them in the hosting provider:
@@ -187,11 +187,11 @@ Its tests: `python -m pytest tests -q`.
 | `EDGEGUARD_MAX_UPLOAD_MB` | `512` | Maximum direct upload size. |
 | `EDGEGUARD_MAX_KAGGLE_MB` | `2048` | Maximum Kaggle archive size. |
 | `EDGEGUARD_SYNC_JOBS` | `0` | `1` runs jobs inline (tests/CLI). Keep `0` when serving. |
-| `EDGEGUARD_CORS_ORIGINS` | localhost dev origins | Comma-separated browser origins allowed to call the API. Set your Vercel URL in production. |
+| `EDGEGUARD_CORS_ORIGINS` | localhost dev origins | Comma-separated browser origins allowed to call the API. Leave unset for the same-origin Render deployment. |
 | `KAGGLE_USERNAME` | unset | Kaggle account username. Backend only. |
 | `KAGGLE_KEY` | unset | Kaggle API key. Backend only; never expose as `VITE_*`. |
 | `KAGGLE_CONFIG_DIR` | `~/.kaggle` | Optional folder containing `kaggle.json`. |
-| `VITE_API_BASE` | empty | Frontend build-time backend origin, e.g. `https://edgeguard-api.onrender.com`. Empty means same-origin. |
+| `VITE_API_BASE` | empty | Frontend build-time backend origin. Leave empty for the bundled single-origin deployment; set it only when the frontend is hosted separately. |
 
 Optional: install `xgboost` in the backend environment to enable the XGBoost model. Without it, the API reports the model as unavailable instead of pretending to train it.
 
@@ -334,7 +334,7 @@ Verification is a model-based re-evaluation of real held-out rows. It is not a p
 
 ## API overview
 
-Base path: `/api`. Interactive schema: `/api/docs`.
+Base path: `/api`. Interactive schema: `/docs`.
 
 | Area | Representative endpoints |
 |------|--------------------------|
@@ -364,7 +364,7 @@ Verified on 2026-11-10 on Windows with Python 3.12.2 and Node 26.4.0.
 | Frontend production build | `cd frontend && npm run build` | **success** in 4.58 s |
 | Preserved legacy suite | `python -m pytest tests -q` | **78 passed** in 33.85 s |
 | Python byte-compile | `python -m compileall -q backend` | exit 0 |
-| Served SPA smoke test | Uvicorn + `curl` | `/api/health` 200, `/` 200, `/datasets` 200 (SPA fallback), `/api/docs` 200 |
+| Served SPA smoke test | Uvicorn + `curl` | `/api/health` 200, `/` 200, `/datasets` 200 (SPA fallback), `/docs` 200 |
 
 The backend suite exercises upload/profiling/versioning, target validation, leakage-safe preprocessing, training, saved-artifact prediction, withheld-family holdout, containment/verification/release, resource budget/benchmark, and report/export/documentation generation.
 
@@ -378,45 +378,51 @@ Known warnings: joblib's NumPy 2.5 pickle deprecation (4,139 warnings in the bac
 
 ## Deployment
 
-### Frontend on Vercel
+### Deploy on Render (single service)
 
-The root `vercel.json` builds `frontend/` and publishes `frontend/dist`:
+[`render.yaml`](render.yaml) is a Render Blueprint that builds the React app, installs the API requirements and serves the UI, REST API and WebSockets from one FastAPI service.
 
-```bash
-npm install -g vercel
-vercel --prod
-```
+1. Push this repository to GitHub.
+2. In Render, choose **New → Blueprint** and select the repository.
+3. Keep the detected `edgeguard-ai` service and click **Apply**. A basic deploy needs no secrets.
+4. Wait for the `/api/health` check to pass, then open the service URL.
 
-Set `VITE_API_BASE` to the public backend origin **before building** (Vite variables are build-time). The rewrite sends client-side routes to `index.html`. Vercel does not host the Python API; deploy it separately below.
+| Setting | Value |
+|---------|-------|
+| Runtime | Python 3.12.7 (Node 22.12.0 for the frontend build) |
+| Build | `pip install -r requirements-api.txt`, then `npm ci && npm run build` in `frontend/` |
+| Start | `uvicorn backend.main:app --host 0.0.0.0 --port $PORT` |
+| Health check | `/api/health` |
+| Data directory | `/tmp/edgeguard` |
 
-### Backend on Render
+Free-plan notes:
 
-`render.yaml` defines a Python web service and a persistent disk:
+- The service sleeps when idle; the first request afterwards can take about a minute.
+- `/tmp/edgeguard` is ephemeral. Datasets, trained models and reports are cleared on every restart or redeploy. For durable state, move to a paid instance and mount a persistent disk at `EDGEGUARD_DATA_DIR`.
+- Keep `EDGEGUARD_MAX_UPLOAD_MB` (default 512 MB) within the disk and request limits of your plan.
 
-- build: `pip install -r requirements-api.txt`
-- start: `uvicorn backend.main:app --host 0.0.0.0 --port $PORT`
-- health check: `/api/health`
-- data directory: `/var/data/edgeguard` on a 5 GB disk
+Optional environment variables (Render dashboard → **Environment**):
 
-Set `EDGEGUARD_CORS_ORIGINS` to the Vercel URL, and set `KAGGLE_USERNAME` / `KAGGLE_KEY` as secret environment variables. The `starter` plan is used because free instances may not support persistent disks; without a disk, SQLite and artifacts are lost on redeploy. For Railway/Fly/Docker, use the same build/start commands and mount a persistent volume at `EDGEGUARD_DATA_DIR`.
+- `KAGGLE_API_TOKEN`, or `KAGGLE_USERNAME` + `KAGGLE_KEY`, to enable Kaggle imports.
+- `EDGEGUARD_CORS_ORIGINS` only if you host the frontend on a different origin.
+- `EDGEGUARD_INGEST_TOKEN` to require a shared secret for telemetry ingestion.
 
-Requirements for any host:
-
-- WebSocket support for `/ws/jobs/{id}` (polling still works without it).
-- Request body limits above your configured upload size.
-- A single backend instance while using SQLite and in-process jobs. Do not run multiple workers against the same SQLite state.
-- HTTPS; add authentication before exposing the app publicly.
-
-### Single-origin deployment
-
-Build the frontend and run only FastAPI:
+### Run the same production build locally
 
 ```bash
-cd frontend && npm install && npm run build && cd ..
+pip install -r requirements-api.txt
+cd frontend && npm ci && npm run build && cd ..
 uvicorn backend.main:app --host 0.0.0.0 --port 8000
 ```
 
-This avoids CORS and WebSocket cross-origin configuration. Put a reverse proxy in front for TLS and upload limits.
+Open `http://localhost:8000`. FastAPI serves the built SPA and the API from one origin, so no `VITE_API_BASE` or CORS setup is needed. Restart uvicorn after rebuilding so it picks up the new `dist`.
+
+### Host requirements
+
+- WebSocket support for `/ws/jobs/{id}` and `/ws/telemetry` (polling still works without it).
+- Request body limits above your configured upload size.
+- A single backend instance while using SQLite and in-process jobs. Do not run multiple workers against the same SQLite state.
+- HTTPS; add authentication before exposing the app publicly.
 
 ---
 
@@ -443,10 +449,11 @@ docs/
 app.py, src/, tests/   preserved original REUG simulation
 results/               original experiment outputs (CRLF CSVs)
 requirements.txt       legacy simulation dependencies
-requirements-api.txt   platform backend dependencies
-render.yaml            Render blueprint
-vercel.json            Vercel frontend deployment
+requirements-api.txt   platform backend runtime dependencies
+requirements-dev.txt   backend test dependencies (pytest, httpx)
+render.yaml            Render Blueprint (single-service deploy)
 .env.example           backend environment reference
+.gitattributes         repository text/binary normalization
 ```
 
 ---
@@ -464,7 +471,7 @@ vercel.json            Vercel frontend deployment
 - **XGBoost is optional.** It is unavailable unless installed; the UI reports this rather than fabricating results.
 - **Frontend tests are not browser E2E.** No Playwright/Cypress suite; responsive and interaction behavior was verified through build and component tests, not automated browsers.
 - **Reports are functional, not publication-formatted.** PDF export is generated from stored metrics; it is not a typeset IEEE paper. Report scheduling is not implemented.
-- **Deployment not exercised.** Vercel/Render configuration is provided, but no public deployment, TLS, proxy upload-limit or persistent-disk test was run here.
+- **Deployment not exercised.** The Render Blueprint is provided, but no public deployment, TLS, proxy upload-limit or persistent-disk test was run here. The free plan uses ephemeral storage, so platform data does not survive a restart.
 - **Bundle size warning.** The main frontend chunk exceeds Vite's 500 kB advisory; code splitting is a future optimization.
 - **Legacy UI remains.** The original Streamlit app is intentionally separate and does not share the platform database.
 - **No CI pipeline.** Tests are run manually; adding GitHub Actions is recommended.

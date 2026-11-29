@@ -232,4 +232,3 @@ def overview() -> dict[str, Any]:
         "latest_samples": latest_samples(6),
         "note": settings.SCOPE_NOTE,
     }
-

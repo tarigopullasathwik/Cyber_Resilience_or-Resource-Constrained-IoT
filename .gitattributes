@@ -1,0 +1,8 @@
+* text=auto
+
+# Keep generated research data and binaries byte-for-byte.
+*.png binary
+*.pdf binary
+*.parquet binary
+*.joblib binary
+*.sqlite3 binary

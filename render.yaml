@@ -3,19 +3,24 @@ services:
     name: edgeguard-ai
     runtime: python
     plan: free
-    buildCommand: >
-      pip install -r requirements-api.txt &&
-      cd frontend && npm install && npm run build && cd ..
+    autoDeploy: true
+    buildCommand: |
+      pip install --no-cache-dir -r requirements-api.txt &&
+      cd frontend &&
+      npm ci --no-audit --no-fund &&
+      npm run build &&
+      cd ..
     startCommand: uvicorn backend.main:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /api/health
     envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.7
+      - key: NODE_VERSION
+        value: 22.12.0
+      # Free instances have an ephemeral filesystem. Data survives only until
+      # the next restart/redeploy; attach a paid persistent disk to keep it.
       - key: EDGEGUARD_DATA_DIR
         value: /tmp/edgeguard
-      - key: EDGEGUARD_CORS_ORIGINS
-        sync: false
-      - key: KAGGLE_API_TOKEN
-        sync: false
-      - key: KAGGLE_USERNAME
-        sync: false
-      - key: KAGGLE_KEY
-        sync: false
+      # Optional integrations: add these in the Render dashboard, not here.
+      #   KAGGLE_API_TOKEN (or KAGGLE_USERNAME + KAGGLE_KEY)
+      #   EDGEGUARD_CORS_ORIGINS (only needed for a separate frontend origin)
