@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -11,12 +12,14 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import db, settings
-from .routers import datasets, ml, operations, ws
+from . import realtime
+from .routers import datasets, devices, ml, operations, telemetry, ws
 
 
 @asynccontextmanager
 async def lifespan(application: FastAPI):
     db.init_db()
+    realtime.hub.bind_loop(asyncio.get_running_loop())
     yield
 
 
@@ -51,8 +54,10 @@ async def value_error_handler(request: Request, exc: ValueError) -> JSONResponse
 
 
 app.include_router(datasets.router)
+app.include_router(devices.router)
 app.include_router(ml.router)
 app.include_router(operations.router)
+app.include_router(telemetry.router)
 app.include_router(ws.router)
 
 

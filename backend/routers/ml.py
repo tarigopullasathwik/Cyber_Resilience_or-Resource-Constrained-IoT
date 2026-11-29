@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import shutil
 from pathlib import Path
 from typing import Any, Literal
@@ -146,6 +147,14 @@ def train_model(body: TrainRequest) -> dict[str, Any]:
     run = preprocessing.get_run(body.preprocess_id)
     if body.dataset_id and run["dataset_id"] != body.dataset_id:
         raise HTTPException(status_code=400, detail="The preprocessing run does not belong to this dataset.")
+    if spec["family"] == "supervised" and not run.get("labelled", True):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "This preprocessing run has no label column. Supervised models need ground "
+                "truth; select an anomaly detector or map a label column and re-run preprocessing."
+            ),
+        )
     name = body.name or f"{spec['label']} · {run['name']}"
     experiment = modeling.create_experiment(
         kind="supervised" if spec["family"] == "supervised" else "anomaly",
@@ -167,6 +176,14 @@ def train_model(body: TrainRequest) -> dict[str, Any]:
 @router.post("/unknown/experiments", status_code=202)
 def start_unknown(body: UnknownRequest) -> dict[str, Any]:
     run = preprocessing.get_run(body.preprocess_id)
+    if not run.get("labelled", True):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Unknown-attack studies need labelled attack families to hold out. "
+                "Map a label column and re-run preprocessing."
+            ),
+        )
     params = body.model_dump()
     params.pop("preprocess_id", None)
     params.pop("dataset_id", None)
@@ -214,12 +231,19 @@ def _run_unknown_job(experiment_id: str, active) -> Any:
 
 @router.post("/experiments/{experiment_id}/predict")
 def predict(experiment_id: str, file: UploadFile = File(...)) -> dict[str, Any]:
-    if not file.filename or not file.filename.lower().endswith((".csv", ".parquet")):
-        raise HTTPException(status_code=415, detail="Upload a CSV or Parquet file of raw feature rows.")
+    if not file.filename or not file.filename.lower().endswith((".csv", ".parquet", ".json")):
+        raise HTTPException(
+            status_code=415, detail="Upload a CSV, Parquet or JSON file of raw feature rows."
+        )
     payload = file.file.read()
     try:
         if file.filename.lower().endswith(".parquet"):
             frame = pd.read_parquet(io.BytesIO(payload))
+        elif file.filename.lower().endswith(".json"):
+            payload_json = json.loads(payload.decode("utf-8"))
+            if isinstance(payload_json, dict):
+                payload_json = payload_json.get("data") or payload_json.get("records") or [payload_json]
+            frame = pd.json_normalize(payload_json)
         else:
             frame = pd.read_csv(io.BytesIO(payload))
     except Exception as exc:  # noqa: BLE001

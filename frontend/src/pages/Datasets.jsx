@@ -32,8 +32,8 @@ export default function Datasets() {
   const handleFiles = async (files) => {
     const file = files?.[0];
     if (!file) return;
-    if (!/\.(csv|parquet)$/i.test(file.name)) {
-      setError(new Error("Only .csv and .parquet files are supported."));
+    if (!/\.(csv|parquet|json|jsonl|ndjson)$/i.test(file.name)) {
+      setError(new Error("Only .csv, .parquet, .json, .jsonl and .ndjson files are supported."));
       return;
     }
     setError(null);
@@ -113,9 +113,9 @@ export default function Datasets() {
           >
             <UploadCloud size={24} className="text-cyan/70" />
             <p className="mt-2 text-[12px] font-semibold text-slate-200">Drop a dataset here, or browse</p>
-            <p className="mt-1 text-[10.5px] text-slate-500">Kaggle exports, Edge-IIoTset CSVs, CICIoT2023, ToN-IoT</p>
+            <p className="mt-1 text-[10.5px] text-slate-500">CSV, Parquet or JSON · Kaggle exports, Edge-IIoTset, CICIoT2023, ToN-IoT</p>
             <p className="mt-2 text-[9.5px] uppercase tracking-[0.12em] text-slate-600">Streamed upload · automatic profiling</p>
-            <input ref={fileRef} type="file" accept=".csv,.parquet" className="hidden" onChange={(event) => handleFiles(event.target.files)} />
+            <input ref={fileRef} type="file" accept=".csv,.parquet,.json,.jsonl,.ndjson" className="hidden" onChange={(event) => handleFiles(event.target.files)} />
           </div>
           {uploading && <div className="mt-3"><Progress value={uploadProgress / 100} message={`Uploading… ${uploadProgress}%`} /></div>}
           <div className="mt-3 grid gap-2 sm:grid-cols-3">
@@ -159,6 +159,9 @@ export default function Datasets() {
             />
             <Button onClick={() => startKaggle(slug.trim())} disabled={!slug.trim() || !kaggle.data?.status?.configured}>
               <DownloadCloud size={13} /> Import slug
+            </Button>
+            <Button variant="ghost" onClick={async () => { try { const r = await api.kaggleVerify(); setMessage(r.ok ? "Kaggle credentials verified." : `Kaggle verification failed: ${r.detail}`); } catch (e) { setError(e); } }} disabled={!kaggle.data?.status?.configured}>
+              Verify token
             </Button>
           </div>
           {!kaggle.data?.status?.configured && (

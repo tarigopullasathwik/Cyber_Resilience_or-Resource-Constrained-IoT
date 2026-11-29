@@ -189,34 +189,42 @@ def _build_pipeline(
 
 def run_preprocessing(dataset_id: str, config: dict[str, Any], job: Job) -> dict[str, Any]:
     dataset = datasets.get_dataset(dataset_id)
-    target_column = config.get("target_column") or dataset.get("target_column")
-    if not target_column:
-        raise PreprocessError(
-            "This dataset has no target column selected. Choose the label column in Dataset Management first."
-        )
-    if target_column not in dataset["columns"]:
+    requested_target = config.get("target_column") or dataset.get("target_column")
+    # Explicitly unlabelled datasets are supported: the pipeline still trains
+    # anomaly detectors, but no accuracy/precision/recall is ever reported
+    # because there is no ground truth.
+    labelled = bool(requested_target) and str(requested_target).strip().lower() not in {
+        "none", "unlabelled", "unlabeled", "__none__", "null", "-",
+    }
+    target_column = str(requested_target) if labelled else None
+    if labelled and target_column not in dataset["columns"]:
         raise PreprocessError(f"Target column '{target_column}' is not present in the dataset.")
 
     job.update(0.05, "Loading dataset")
     frame = datasets.read_frame(dataset_id)
-    if target_column not in frame.columns:
+    if labelled and target_column not in frame.columns:
         raise PreprocessError(f"Target column '{target_column}' is missing from the stored file.")
 
     before_missing = int(frame.isna().sum().sum())
     before_rows = int(len(frame))
 
-    frame = frame[frame[target_column].notna()].copy()
-    if frame.empty:
-        raise PreprocessError("Every row has a missing target label.")
-
-    y_original = frame[target_column].astype(str).str.strip()
-    benign_labels = _benign_labels(y_original, config.get("benign_labels"))
-    y_binary = (~y_original.str.lower().isin({label.lower() for label in benign_labels})).astype(int)
-    if y_binary.nunique() < 2:
-        raise PreprocessError(
-            "The selected target column contains only one class after mapping benign labels. "
-            "Choose a target column with both benign and attack records."
-        )
+    if labelled:
+        frame = frame[frame[target_column].notna()].copy()
+        if frame.empty:
+            raise PreprocessError("Every row has a missing target label.")
+        y_original = frame[target_column].astype(str).str.strip()
+        benign_labels = _benign_labels(y_original, config.get("benign_labels"))
+        y_binary = (~y_original.str.lower().isin({label.lower() for label in benign_labels})).astype(int)
+        if y_binary.nunique() < 2:
+            raise PreprocessError(
+                "The selected target column contains only one class after mapping benign labels. "
+                "Choose a target column with both benign and attack records, or mark the dataset "
+                "as unlabelled to use unsupervised detection only."
+            )
+    else:
+        benign_labels = []
+        y_original = pd.Series(["unlabelled"] * len(frame), index=frame.index, dtype="object")
+        y_binary = pd.Series(0, index=frame.index, dtype=int)
 
     frame["__target_original"] = y_original.values
     frame["__target_binary"] = y_binary.values
@@ -238,7 +246,8 @@ def run_preprocessing(dataset_id: str, config: dict[str, Any], job: Job) -> dict
     if max_rows and len(frame) > max_rows:
         warnings.filterwarnings("ignore", category=UserWarning)
         frame, _ = train_test_split(
-            frame, train_size=max_rows, stratify=frame["__target_binary"],
+            frame, train_size=max_rows,
+            stratify=frame["__target_binary"] if labelled else None,
             random_state=int(config.get("random_state", 42)),
         )
         sampled = True
@@ -267,7 +276,7 @@ def run_preprocessing(dataset_id: str, config: dict[str, Any], job: Job) -> dict
         incomplete_rows = before_incomplete - int(len(frame))
         if frame.empty:
             raise PreprocessError("Every row has a missing feature value after choosing drop-rows handling.")
-        if frame["__target_binary"].nunique() < 2:
+        if labelled and frame["__target_binary"].nunique() < 2:
             raise PreprocessError("Dropping incomplete rows removed one of the target classes.")
 
     # --- split first, fit later ------------------------------------------------ #
@@ -278,16 +287,17 @@ def run_preprocessing(dataset_id: str, config: dict[str, Any], job: Job) -> dict
     if test_size + val_size >= 0.8:
         raise PreprocessError("test_size + val_size must leave at least 20% for training.")
     random_state = int(config.get("random_state", 42))
-    y = frame["__target_binary"]
+    stratify = frame["__target_binary"] if labelled else None
     train_frame, test_frame = train_test_split(
-        frame, test_size=test_size, stratify=y, random_state=random_state
+        frame, test_size=test_size, stratify=stratify, random_state=random_state
     )
     relative_val = val_size / (1.0 - test_size)
     train_frame, val_frame = train_test_split(
-        train_frame, test_size=relative_val, stratify=train_frame["__target_binary"],
+        train_frame, test_size=relative_val,
+        stratify=train_frame["__target_binary"] if labelled else None,
         random_state=random_state,
     )
-    if train_frame["__target_binary"].nunique() < 2:
+    if labelled and train_frame["__target_binary"].nunique() < 2:
         raise PreprocessError("The training split contains only one class. Provide more attack/benign rows.")
 
     job.update(0.2, "Fitting preprocessing on the training split")
@@ -331,7 +341,7 @@ def run_preprocessing(dataset_id: str, config: dict[str, Any], job: Job) -> dict
     # --- imbalance handling: training split only ------------------------------- #
     imbalance = config.get("imbalance", "class_weight")
     oversampled = False
-    if imbalance == "oversample":
+    if labelled and imbalance == "oversample":
         counts = train_ready["__target_binary"].value_counts()
         target_count = int(counts.max())
         rng = np.random.default_rng(random_state)
@@ -366,6 +376,7 @@ def run_preprocessing(dataset_id: str, config: dict[str, Any], job: Job) -> dict
             "categorical_columns": categorical,
             "feature_names": feature_names,
             "target_column": target_column,
+            "labelled": labelled,
             "benign_labels": benign_labels,
         },
         preprocessor_path,
@@ -380,6 +391,7 @@ def run_preprocessing(dataset_id: str, config: dict[str, Any], job: Job) -> dict
     stats = {
         "dataset": {"id": dataset_id, "name": dataset["name"], "version": dataset["version"]},
         "target_column": target_column,
+        "labelled": labelled,
         "benign_labels": benign_labels,
         "attack_families": families,
         "before": {
@@ -448,6 +460,7 @@ def run_preprocessing(dataset_id: str, config: dict[str, Any], job: Job) -> dict
         "artifact_path": str(artifact_dir),
         "preprocessor_path": str(preprocessor_path),
         "target_column": target_column,
+        "labelled": int(labelled),
         "feature_names_json": db.as_json(feature_names),
         "families_json": db.as_json(families),
         "train_rows": int(len(train_ready)),
@@ -466,6 +479,7 @@ def preprocess_record(row: dict[str, Any], stats: dict[str, Any] | None = None) 
         "dataset_id": row["dataset_id"],
         "name": row["name"],
         "target_column": row["target_column"],
+        "labelled": bool(row.get("labelled", 1)),
         "feature_names": db.parse_json(row.get("feature_names_json"), []),
         "families": db.parse_json(row.get("families_json"), []),
         "train_rows": row["train_rows"],

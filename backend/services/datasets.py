@@ -2,16 +2,9 @@
 
 from __future__ import annotations
 
-import base64
 import json
-import os
 import re
 import shutil
-import subprocess
-import sys
-import urllib.error
-import urllib.request
-import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -20,8 +13,27 @@ import pandas as pd
 
 from .. import db, settings
 from ..jobs import Job
+from . import kaggle
 
-SUPPORTED_SUFFIXES = {".csv", ".parquet"}
+SUPPORTED_SUFFIXES = {".csv", ".parquet", ".json", ".jsonl", ".ndjson"}
+JSON_SUFFIXES = {".json", ".jsonl", ".ndjson"}
+
+#: Role keys the platform understands. ``label`` is the target column; the rest
+#: identify devices and traffic endpoints so profiling, per-device baselines and
+#: live ingestion can use them when they exist.
+ROLE_FIELDS = (
+    "label", "device_id", "timestamp", "source_ip", "destination_ip",
+    "source_port", "destination_port", "protocol",
+)
+ROLE_PATTERNS: dict[str, re.Pattern[str]] = {
+    "device_id": re.compile(r"(^device([_ ]?id)?$|device.?id|sensor.?id|node.?id|^host$|^client.?id$)", re.I),
+    "timestamp": re.compile(r"(timestamp|^time$|^ts$|datetime|event.?time|@timestamp)", re.I),
+    "source_ip": re.compile(r"(src|source).?(ip|addr)|^saddr$|^ip\.src$", re.I),
+    "destination_ip": re.compile(r"(dst|dest|destination).?(ip|addr)|^daddr$|^ip\.dst$", re.I),
+    "source_port": re.compile(r"(src|source).?port|^sport$", re.I),
+    "destination_port": re.compile(r"(dst|dest|destination).?port|^dport$", re.I),
+    "protocol": re.compile(r"^protocol$|proto(col)?\.?name", re.I),
+}
 TARGET_HINTS = re.compile(
     r"(^label$|label|attack|^class$|class_|category|^target$|malicious|^type$|anomaly|^normal$)", re.I
 )
@@ -104,6 +116,144 @@ def _read_head(path: Path, fmt: str, limit: int) -> pd.DataFrame:
     if fmt == "parquet":
         return pd.read_parquet(path).head(limit)
     return pd.read_csv(path, nrows=limit, low_memory=False)
+
+
+def _json_to_csv(source: Path, destination: Path) -> None:
+    """Convert a JSON/JSONL upload into a CSV file the pipeline already supports.
+
+    Accepts a list of objects, a single object, ``{"data": [...]}`` (common in
+    exported IoT telemetry) and newline-delimited JSON. Anything else is rejected
+    with a readable message rather than guessed at.
+    """
+
+    records: Any
+    try:
+        if source.suffix.lower() in {".jsonl", ".ndjson"}:
+            records = []
+            for line_number, line in enumerate(source.read_text(encoding="utf-8").splitlines(), 1):
+                if not line.strip():
+                    continue
+                try:
+                    records.append(json.loads(line))
+                except ValueError as exc:
+                    raise DatasetError(
+                        f"Malformed JSON on line {line_number} of {source.name}: {exc.msg}"
+                    ) from exc
+        else:
+            records = json.loads(source.read_text(encoding="utf-8"))
+    except UnicodeDecodeError as exc:
+        raise DatasetError("The JSON file is not valid UTF-8 text.") from exc
+    except ValueError as exc:
+        raise DatasetError(f"Malformed JSON: {getattr(exc, 'msg', str(exc))}") from exc
+
+    if isinstance(records, dict):
+        for key in ("data", "records", "rows", "items"):
+            if isinstance(records.get(key), list):
+                records = records[key]
+                break
+        else:
+            records = [records]
+    if not isinstance(records, list) or not records:
+        raise DatasetError("The JSON file must contain a non-empty array of objects.")
+    if not all(isinstance(item, dict) for item in records):
+        raise DatasetError(
+            "JSON records must be objects with named fields so columns can be inferred."
+        )
+    frame = pd.json_normalize(records)
+    if frame.empty or frame.shape[1] == 0:
+        raise DatasetError("The JSON file produced no usable columns.")
+    frame.to_csv(destination, index=False)
+
+
+def _validate_frame(frame: pd.DataFrame, fmt: str) -> dict[str, Any]:
+    """Cheap structural validation reported alongside the profile."""
+
+    columns = [str(column) for column in frame.columns]
+    duplicates = sorted({column for column in columns if columns.count(column) > 1})
+    all_missing = [column for column in frame.columns if frame[column].isna().all()]
+    constant = [
+        column for column in frame.columns
+        if frame[column].nunique(dropna=False) <= 1 and column not in all_missing
+    ]
+    unnamed = [column for column in columns if column.lower().startswith("unnamed:")]
+    empty_rows = int(frame.isna().all(axis=1).sum()) if len(frame) else 0
+    issues: list[str] = []
+    if duplicates:
+        issues.append("Duplicate column names: " + ", ".join(duplicates[:6]))
+    if all_missing:
+        issues.append("Columns with no values: " + ", ".join(all_missing[:6]))
+    if unnamed:
+        issues.append("Index-like unnamed columns were detected: " + ", ".join(unnamed[:4]))
+    if empty_rows:
+        issues.append(f"{empty_rows} row(s) are completely empty.")
+    if len(columns) < 2:
+        issues.append("The file only has one column of data.")
+    return {
+        "format": fmt,
+        "columns": len(columns),
+        "duplicate_columns": duplicates,
+        "all_missing_columns": all_missing,
+        "constant_columns": constant,
+        "unnamed_columns": unnamed,
+        "empty_rows": empty_rows,
+        "issues": issues,
+        "valid": not duplicates and len(columns) >= 2 and len(frame) >= 1,
+    }
+
+
+def _numeric_stats(frame: pd.DataFrame, limit: int = 40) -> dict[str, Any]:
+    stats: dict[str, Any] = {}
+    numeric = frame.select_dtypes(include=[np.number])
+    for column in list(numeric.columns)[:limit]:
+        series = numeric[column].replace([np.inf, -np.inf], np.nan).dropna()
+        if series.empty:
+            continue
+        stats[str(column)] = {
+            "count": int(series.count()),
+            "mean": _json_value(series.mean()),
+            "std": _json_value(series.std()),
+            "min": _json_value(series.min()),
+            "p25": _json_value(series.quantile(0.25)),
+            "median": _json_value(series.median()),
+            "p75": _json_value(series.quantile(0.75)),
+            "max": _json_value(series.max()),
+            "zeros": int((series == 0).sum()),
+        }
+    return stats
+
+
+def _categorical_profile(frame: pd.DataFrame, limit: int = 40) -> dict[str, Any]:
+    profile: dict[str, Any] = {}
+    for column in list(frame.columns)[:200]:
+        series = frame[column]
+        if pd.api.types.is_numeric_dtype(series):
+            continue
+        unique = int(series.nunique(dropna=True))
+        counts = series.astype("string").fillna("(missing)").value_counts().head(10)
+        profile[str(column)] = {
+            "unique": unique,
+            "missing": int(series.isna().sum()),
+            "top": [{"value": str(key), "count": int(value)} for key, value in counts.items()],
+        }
+        if len(profile) >= limit:
+            break
+    return profile
+
+
+def suggest_roles(frame: pd.DataFrame, columns: list[str]) -> dict[str, str | None]:
+    """Infer column roles conservatively; never assume an arbitrary column is a label."""
+
+    roles: dict[str, str | None] = {field: None for field in ROLE_FIELDS}
+    for field in ("label", "device_id", "timestamp", "source_ip", "destination_ip",
+                  "source_port", "destination_port", "protocol"):
+        if field == "label":
+            candidates = _target_candidates(frame)
+            roles[field] = _pick_target(candidates, columns)
+            continue
+        pattern = ROLE_PATTERNS[field]
+        match = next((column for column in columns if pattern.search(column)), None)
+        roles[field] = match
+    return roles
 
 
 def _class_distribution(frame: pd.DataFrame, column: str | None, limit: int = 30) -> dict[str, int]:
@@ -207,6 +357,9 @@ def profile_file(path: Path, fmt: str, sample_limit: int = 50_000) -> dict[str, 
         "class_distribution": _class_distribution(sample, target),
         "profiled_rows": int(len(sample)),
         "profile_sampled": rows > sample_limit,
+        "numeric_stats": _numeric_stats(sample),
+        "categorical": _categorical_profile(sample),
+        "validation": _validate_frame(sample, fmt),
     }
 
 
@@ -231,19 +384,55 @@ def import_path(
 ) -> dict[str, Any]:
     suffix = Path(original_filename).suffix.lower()
     if suffix not in SUPPORTED_SUFFIXES:
-        raise DatasetError("Only CSV and Parquet files are supported.")
+        raise DatasetError(
+            "Unsupported file type. Upload CSV, Parquet or JSON/JSONL data."
+        )
     if not source.exists() or source.stat().st_size == 0:
         raise DatasetError("The file is empty.")
 
     dataset_name = name or _safe_stem(original_filename)
     version, parent_id = _next_version(dataset_name)
     dataset_id = db.new_id("ds_")
-    stored_name = f"{dataset_id}__{_safe_stem(original_filename)}{suffix}"
-    destination = settings.DATASET_DIR / stored_name
-    shutil.copy2(source, destination)
+    stem = _safe_stem(original_filename)
+    if suffix in JSON_SUFFIXES:
+        # JSON is converted to CSV once at import time; the stored original keeps
+        # the pipeline's single, well-tested CSV reader for every format.
+        destination = settings.DATASET_DIR / f"{dataset_id}__{stem}.csv"
+        fmt = "csv"
+        try:
+            _json_to_csv(source, destination)
+        except DatasetError:
+            destination.unlink(missing_ok=True)
+            raise
+        except OSError as exc:
+            destination.unlink(missing_ok=True)
+            raise DatasetError(f"Could not convert the JSON upload: {exc}") from exc
+        note_suffix = " (converted from JSON)"
+    else:
+        destination = settings.DATASET_DIR / f"{dataset_id}__{stem}{suffix}"
+        shutil.copy2(source, destination)
+        fmt = "csv" if suffix == ".csv" else "parquet"
+        note_suffix = ""
 
-    fmt = "csv" if suffix == ".csv" else "parquet"
-    profile = profile_file(destination, fmt)
+    try:
+        profile = profile_file(destination, fmt)
+    except Exception:
+        destination.unlink(missing_ok=True)
+        raise
+    if profile["rows"] == 0:
+        destination.unlink(missing_ok=True)
+        raise DatasetError("The uploaded file contains a header but no data rows.")
+    validation = profile["validation"]
+    if not validation["valid"]:
+        destination.unlink(missing_ok=True)
+        details = "; ".join(validation["issues"]) or "the schema could not be validated"
+        raise DatasetError(f"Dataset validation failed: {details}")
+
+    roles = suggest_roles(
+        _read_head(destination, fmt, min(2000, max(profile["profiled_rows"], 1))),
+        profile["columns"],
+    )
+    roles["label"] = profile["suggested_target"]
     record = {
         "id": dataset_id,
         "name": dataset_name,
@@ -263,8 +452,12 @@ def import_path(
         "duplicates": profile["duplicates"],
         "class_distribution_json": db.as_json(profile["class_distribution"]),
         "target_candidates_json": db.as_json(profile["target_candidates"]),
+        "roles_json": db.as_json(roles),
+        "numeric_stats_json": db.as_json(profile["numeric_stats"]),
+        "categorical_json": db.as_json(profile["categorical"]),
+        "validation_json": db.as_json(validation),
         "status": "ready",
-        "notes": notes,
+        "notes": f"{notes}{note_suffix}" if notes else (note_suffix.strip() or None),
         "created_at": db.utc_now(),
     }
     db.insert("datasets", record)
@@ -290,6 +483,10 @@ def dataset_record(row: dict[str, Any]) -> dict[str, Any]:
         "duplicates": row.get("duplicates", 0),
         "class_distribution": db.parse_json(row.get("class_distribution_json"), {}),
         "target_candidates": db.parse_json(row.get("target_candidates_json"), []),
+        "roles": db.parse_json(row.get("roles_json"), {}),
+        "numeric_stats": db.parse_json(row.get("numeric_stats_json"), {}),
+        "categorical": db.parse_json(row.get("categorical_json"), {}),
+        "validation": db.parse_json(row.get("validation_json"), {}),
         "status": row["status"],
         "notes": row.get("notes"),
         "created_at": row["created_at"],
@@ -316,16 +513,53 @@ def get_dataset_row(dataset_id: str) -> dict[str, Any]:
 
 
 def set_target(dataset_id: str, target_column: str) -> dict[str, Any]:
+    return set_roles(dataset_id, {"label": target_column})
+
+
+def set_roles(dataset_id: str, roles: dict[str, Any]) -> dict[str, Any]:
+    """Assign semantic column roles, validating every column exists.
+
+    The label role is only ever applied when the caller names a real column, so
+    an arbitrary feature is never silently treated as ground truth. Passing
+    ``None`` (or ``""``) clears the label and marks the dataset unlabelled.
+    """
+
     row = get_dataset_row(dataset_id)
     columns = db.parse_json(row["columns_json"], [])
-    if target_column not in columns:
-        raise DatasetError(f"Column '{target_column}' does not exist in this dataset.")
-    frame = _read_head(Path(row["stored_path"]), row["format"], 100_000)
-    distribution = _class_distribution(frame, target_column)
-    db.execute(
-        "UPDATE datasets SET target_column = ?, class_distribution_json = ? WHERE id = ?",
-        (target_column, db.as_json(distribution), dataset_id),
-    )
+    lowered = {str(column).lower(): str(column) for column in columns}
+    current = db.parse_json(row.get("roles_json"), {})
+    updated: dict[str, Any] = {field: current.get(field) for field in ROLE_FIELDS}
+    for field, value in (roles or {}).items():
+        if field not in ROLE_FIELDS:
+            raise DatasetError(f"Unknown column role '{field}'.")
+        if value in (None, ""):
+            updated[field] = None
+            continue
+        resolved = lowered.get(str(value).lower())
+        if resolved is None:
+            raise DatasetError(f"Column '{value}' does not exist in this dataset.")
+        updated[field] = resolved
+
+    if updated.get("source_ip") and updated.get("device_id") == updated.get("source_ip"):
+        raise DatasetError("The device ID and source IP roles must be different columns.")
+
+    target = updated.get("label")
+    distribution_config = current.get("label_distribution") or {}
+    if target:
+        frame = _read_head(Path(row["stored_path"]), row["format"], 100_000)
+        distribution = _class_distribution(frame, target)
+        distribution_config = distribution
+        db.execute(
+            "UPDATE datasets SET target_column = ?, class_distribution_json = ?, roles_json = ?"
+            " WHERE id = ?",
+            (target, db.as_json(distribution), db.as_json(updated), dataset_id),
+        )
+    else:
+        db.execute(
+            "UPDATE datasets SET target_column = NULL, class_distribution_json = '{}',"
+            " roles_json = ? WHERE id = ?",
+            (db.as_json(updated), dataset_id),
+        )
     return get_dataset(dataset_id)
 
 
@@ -380,179 +614,66 @@ def read_frame(dataset_id: str) -> pd.DataFrame:
 # --------------------------------------------------------------------------- #
 # Kaggle
 # --------------------------------------------------------------------------- #
-def _kaggle_credentials() -> tuple[str, str, str]:
-    username = os.environ.get("KAGGLE_USERNAME", "").strip()
-    key = os.environ.get("KAGGLE_KEY", "").strip()
-    if username and key:
-        return username, key, "environment"
-    config_candidates = []
-    if os.environ.get("KAGGLE_CONFIG_DIR"):
-        config_candidates.append(Path(os.environ["KAGGLE_CONFIG_DIR"]) / "kaggle.json")
-    config_candidates.append(Path.home() / ".kaggle" / "kaggle.json")
-    for config_path in config_candidates:
-        if config_path.exists():
-            try:
-                payload = json.loads(config_path.read_text(encoding="utf-8"))
-                username = str(payload.get("username", "")).strip()
-                key = str(payload.get("key", "")).strip()
-                if username and key:
-                    return username, key, str(config_path)
-            except (OSError, ValueError):
-                continue
-    return "", "", ""
-
-
 def kaggle_status() -> dict[str, Any]:
-    username, key, source = _kaggle_credentials()
-    return {
-        "configured": bool(username and key),
-        "source": source,
-        "hint": (
-            "Kaggle credentials are configured on the backend."
-            if username and key
-            else "Set KAGGLE_USERNAME and KAGGLE_KEY on the backend, or upload a dataset you downloaded manually."
-        ),
-    }
+    """Credential status without ever returning token material."""
+    return kaggle.credential_status()
+
+
+def kaggle_verify() -> dict[str, Any]:
+    """Actively check the configured Kaggle credentials against the API."""
+    return kaggle.verify_credentials()
 
 
 def kaggle_presets() -> list[dict[str, str]]:
     return KAGGLE_PRESETS
 
 
-def _download_kaggle_archive(slug: str, job: Job) -> Path:
-    username, key, _ = _kaggle_credentials()
-    if not (username and key):
-        raise DatasetError(
-            "Kaggle credentials are not configured. Set KAGGLE_USERNAME and KAGGLE_KEY "
-            "in the backend environment (never in the frontend), or upload the CSV manually."
-        )
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", slug):
-        raise DatasetError("Kaggle dataset reference must look like 'owner/dataset-slug'.")
-
-    target = settings.KAGGLE_DIR / f"{slug.replace('/', '__')}.zip"
-    target.unlink(missing_ok=True)
-    token = base64.b64encode(f"{username}:{key}".encode("utf-8")).decode("ascii")
-    request = urllib.request.Request(
-        f"https://www.kaggle.com/api/v1/datasets/download/{slug}",
-        headers={"Authorization": f"Basic {token}", "User-Agent": "EdgeGuardAI/1.0"},
-    )
-    job.update(0.05, f"Requesting {slug} from Kaggle")
-    total = 0
-    try:
-        with urllib.request.urlopen(request, timeout=120) as response, open(target, "wb") as handle:
-            content_length = int(response.headers.get("Content-Length") or 0)
-            while True:
-                chunk = response.read(1024 * 1024)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > settings.MAX_KAGGLE_BYTES:
-                    handle.close()
-                    target.unlink(missing_ok=True)
-                    raise DatasetError("The Kaggle archive exceeds the configured size limit.")
-                handle.write(chunk)
-                if content_length:
-                    job.update(0.05 + 0.5 * total / content_length,
-                               f"Downloading archive ({total // (1024 * 1024)} MB)")
-    except urllib.error.HTTPError as exc:
-        target.unlink(missing_ok=True)
-        if exc.code == 401:
-            raise DatasetError("Kaggle rejected the credentials (HTTP 401). Check KAGGLE_USERNAME/KAGGLE_KEY.") from exc
-        if exc.code == 403:
-            raise DatasetError(
-                "Kaggle returned 403. Accept the dataset rules on Kaggle with this account first."
-            ) from exc
-        if exc.code == 404:
-            raise DatasetError("Kaggle dataset not found. Check the owner/slug reference.") from exc
-        raise DatasetError(f"Kaggle download failed with HTTP {exc.code}.") from exc
-    except urllib.error.URLError as exc:
-        target.unlink(missing_ok=True)
-        raise DatasetError(f"Could not reach Kaggle: {exc.reason}") from exc
-    return target
-
-
-def _safe_extract(archive: Path) -> list[Path]:
-    destination = settings.KAGGLE_DIR / archive.stem
-    destination.mkdir(parents=True, exist_ok=True)
-    extracted: list[Path] = []
-    with zipfile.ZipFile(archive) as bundle:
-        members = [info for info in bundle.infolist() if not info.is_dir()]
-        declared = sum(info.file_size for info in members)
-        if declared > settings.MAX_KAGGLE_BYTES:
-            raise DatasetError("The extracted Kaggle archive exceeds the configured size limit.")
-        for info in members:
-            suffix = Path(info.filename).suffix.lower()
-            if suffix not in SUPPORTED_SUFFIXES or "__MACOSX" in info.filename:
-                continue
-            relative = Path(info.filename)
-            if relative.is_absolute() or ".." in relative.parts:
-                continue
-            output = destination / relative.name
-            counter = 1
-            while output.exists():
-                output = destination / f"{relative.stem}_{counter}{relative.suffix}"
-                counter += 1
-            with bundle.open(info) as source, open(output, "wb") as handle:
-                shutil.copyfileobj(source, handle)
-            extracted.append(output)
-    return extracted
-
-
-def _is_zip(path: Path) -> bool:
-    try:
-        with open(path, "rb") as handle:
-            return handle.read(4) == b"PK\x03\x04"
-    except OSError:
-        return False
-
-
 def import_kaggle(slug: str, job: Job) -> list[dict[str, Any]]:
-    archive = _download_kaggle_archive(slug, job)
-    job.update(0.6, "Download complete, extracting")
-    if _is_zip(archive):
-        files = _safe_extract(archive)
-    else:
-        suffix = ".csv" if archive.suffix.lower() != ".parquet" else ".parquet"
-        fallback = archive.with_suffix(suffix)
-        archive.rename(fallback)
-        files = [fallback]
-    if not files:
+    """Download, extract and persist an arbitrary Kaggle dataset."""
+
+    reference = kaggle.validate_slug(slug)
+
+    def progress(value: float, message: str) -> None:
+        job.update(0.02 + 0.58 * max(0.0, min(1.0, value)), message)
+
+    files = kaggle.download_and_extract(reference, progress)
+    job.update(0.62, f"Validating {len(files)} extracted file(s)")
+    supported = [path for path in files if path.suffix.lower() in SUPPORTED_SUFFIXES]
+    if not supported:
         raise DatasetError("No CSV or Parquet files were found in the Kaggle archive.")
+    cap = 20
     imported: list[dict[str, Any]] = []
-    for index, path in enumerate(files[:8]):
-        job.update(0.65 + 0.3 * index / max(len(files[:8]), 1), f"Profiling {path.name}")
-        imported.append(
-            import_path(
-                path,
-                path.name,
-                origin="kaggle",
-                notes=f"Imported from Kaggle dataset {slug}",
-                name=f"{slug.split('/')[-1]}__{_safe_stem(path.name)}",
-            )
+    skipped: list[str] = []
+    for index, path in enumerate(supported):
+        if index >= cap:
+            skipped.append(path.name)
+            continue
+        job.update(
+            0.65 + 0.33 * index / max(len(supported[:cap]), 1),
+            f"Validating and profiling {path.name} ({index + 1}/{len(supported[:cap])})",
         )
-    job.update(0.99, f"Imported {len(imported)} file(s)")
+        try:
+            imported.append(
+                import_path(
+                    path,
+                    path.name,
+                    origin="kaggle",
+                    notes=f"Imported from Kaggle dataset {reference}",
+                    name=f"{reference.split('/')[-1]}__{_safe_stem(path.name)}",
+                )
+            )
+        except DatasetError as exc:
+            skipped.append(f"{path.name} ({exc})")
+    if not imported:
+        raise DatasetError(
+            "Kaggle files were downloaded but none could be imported: " + "; ".join(skipped[:4])
+        )
+    note = f"Imported {len(imported)} file(s) from {reference}."
+    if skipped:
+        note += f" Skipped: {'; '.join(skipped[:4])}."
+    job.update(0.99, note)
     return imported
 
 
 def export_dataset_csv(dataset_id: str) -> pd.DataFrame:
     return read_frame(dataset_id)
-
-
-def optional_kaggle_cli(slug: str, job: Job) -> Path:
-    """Fallback helper kept for environments that only expose the Kaggle CLI."""
-    job.update(0.05, "Trying the Kaggle CLI")
-    output = settings.KAGGLE_DIR / slug.replace("/", "__")
-    output.mkdir(parents=True, exist_ok=True)
-    result = subprocess.run(
-        [sys.executable, "-m", "kaggle", "datasets", "download", "-d", slug, "-p", str(output), "--unzip"],
-        capture_output=True,
-        text=True,
-        timeout=900,
-        check=False,
-    )
-    if result.returncode != 0:
-        raise DatasetError(f"Kaggle CLI failed: {result.stderr.strip() or result.stdout.strip()}")
-    candidates = [path for path in output.rglob("*") if path.suffix.lower() in SUPPORTED_SUFFIXES]
-    if not candidates:
-        raise DatasetError("Kaggle CLI produced no CSV/Parquet files.")
-    return candidates[0]

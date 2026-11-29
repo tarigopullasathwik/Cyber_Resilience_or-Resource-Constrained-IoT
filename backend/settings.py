@@ -34,7 +34,32 @@ for _directory in (DATA_DIR, DATASET_DIR, ARTIFACT_DIR, MODEL_DIR, REPORT_DIR, K
 
 MAX_UPLOAD_BYTES: int = int(float(os.environ.get("EDGEGUARD_MAX_UPLOAD_MB", "512")) * 1024 * 1024)
 MAX_KAGGLE_BYTES: int = int(float(os.environ.get("EDGEGUARD_MAX_KAGGLE_MB", "2048")) * 1024 * 1024)
+MAX_EXTRACT_BYTES: int = int(
+    float(os.environ.get("EDGEGUARD_MAX_EXTRACT_MB", os.environ.get("EDGEGUARD_MAX_KAGGLE_MB", "2048")))
+    * 1024 * 1024
+)
+KAGGLE_TIMEOUT_SECONDS: float = float(os.environ.get("EDGEGUARD_KAGGLE_TIMEOUT", "120"))
 SYNC_JOBS: bool = _as_bool(os.environ.get("EDGEGUARD_SYNC_JOBS"), False)
+
+# --- live telemetry -------------------------------------------------------- #
+# Shared secret for the telemetry ingestion endpoints. When unset, ingestion is
+# open (development only) and the status endpoint advertises that.
+INGEST_TOKEN: str = os.environ.get("EDGEGUARD_INGEST_TOKEN", "").strip()
+# A device is considered offline when no telemetry/heartbeat arrived in this window.
+DEVICE_STALE_SECONDS: int = int(os.environ.get("EDGEGUARD_DEVICE_STALE_SECONDS", "120"))
+# Streaming detector: minimum observations before a device profile is trusted.
+DETECTION_WARMUP_SAMPLES: int = int(os.environ.get("EDGEGUARD_WARMUP_SAMPLES", "20"))
+DETECTION_WINDOW: int = int(os.environ.get("EDGEGUARD_DETECTION_WINDOW", "240"))
+DETECTION_BASELINE_SAMPLES: int = int(os.environ.get("EDGEGUARD_BASELINE_SAMPLES", "120"))
+
+# --- MQTT (optional; only used when paho-mqtt is installed) ----------------- #
+MQTT_BROKER: str = os.environ.get("EDGEGUARD_MQTT_BROKER", "").strip()
+MQTT_PORT: int = int(os.environ.get("EDGEGUARD_MQTT_PORT", "1883"))
+MQTT_TOPIC: str = os.environ.get("EDGEGUARD_MQTT_TOPIC", "edgeguard/telemetry/#").strip()
+MQTT_USERNAME: str = os.environ.get("EDGEGUARD_MQTT_USERNAME", "").strip()
+MQTT_PASSWORD: str = os.environ.get("EDGEGUARD_MQTT_PASSWORD", "")
+MQTT_TLS: bool = _as_bool(os.environ.get("EDGEGUARD_MQTT_TLS"), False)
+MQTT_CLIENT_ID: str = os.environ.get("EDGEGUARD_MQTT_CLIENT_ID", "edgeguard-backend").strip()
 
 CORS_ORIGINS: list[str] = [
     origin.strip()

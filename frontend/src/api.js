@@ -84,7 +84,11 @@ export const api = {
     request(`/api/datasets/${id}/target`, { method: "PATCH", body: { target_column } }),
   deleteDataset: (id) => request(`/api/datasets/${id}`, { method: "DELETE" }),
   kaggleStatus: () => request("/api/kaggle/status"),
+  kagglePresets: () => request("/api/kaggle/presets"),
+  kaggleVerify: () => request("/api/kaggle/verify", { method: "POST" }),
   importKaggle: (slug) => request("/api/kaggle/import", { method: "POST", body: { slug } }),
+
+  setRoles: (id, roles) => request(`/api/datasets/${id}/roles`, { method: "PATCH", body: roles }),
 
   preprocessingRuns: (datasetId) =>
     request(`/api/preprocess/runs${datasetId ? `?dataset_id=${datasetId}` : ""}`),
@@ -101,6 +105,23 @@ export const api = {
   predict: (id, file) => upload(`/api/experiments/${id}/predict`, file),
 
   job: (id) => request(`/api/jobs/${id}`),
+
+  devices: () => request("/api/devices"),
+  deviceSummary: () => request("/api/devices/summary"),
+  device: (id) => request(`/api/devices/${id}`),
+  registerDevice: (payload) => request("/api/devices/register", { method: "POST", body: payload }),
+  updateDevice: (id, payload) => request(`/api/devices/${id}`, { method: "PATCH", body: payload }),
+  deleteDevice: (id) => request(`/api/devices/${id}`, { method: "DELETE" }),
+
+  telemetryStatus: () => request("/api/telemetry/status"),
+  telemetryRecent: (limit = 100, deviceId) => request(`/api/telemetry/recent?limit=${limit}${deviceId ? `&device_id=${encodeURIComponent(deviceId)}` : ""}`),
+  telemetryIngest: (payload, token) => request("/api/telemetry", { method: "POST", headers: token ? { "X-EdgeGuard-Token": token } : {}, body: payload }),
+  telemetryBatch: (payload, token) => request("/api/telemetry/batch", { method: "POST", headers: token ? { "X-EdgeGuard-Token": token } : {}, body: payload }),
+  telemetryHeartbeat: (payload, token) => request("/api/telemetry/heartbeat", { method: "POST", headers: token ? { "X-EdgeGuard-Token": token } : {}, body: payload }),
+  telemetryAttachExperiment: (experimentId) => request("/api/telemetry/attach-experiment", { method: "POST", body: { experiment_id: experimentId } }),
+  mqttStatus: () => request("/api/mqtt/status"),
+  mqttConnect: (payload) => request("/api/mqtt/connect", { method: "POST", body: payload }),
+  mqttDisconnect: () => request("/api/mqtt/disconnect", { method: "POST" }),
 
   containmentStatus: () => request("/api/containment/status"),
   simulateContainment: (payload) =>
@@ -130,6 +151,14 @@ export const api = {
   exportUrl: (experimentId, format = "csv") => `${BASE}/api/analytics/export?experiment_id=${experimentId}&format=${format}`,
   reportDownloadUrl: (reportId) => `${BASE}/api/reports/${reportId}/download`,
 };
+
+export function telemetrySocketUrl() {
+  if (import.meta.env.VITE_API_BASE) {
+    return `${import.meta.env.VITE_API_BASE.replace(/^http/, "ws")}/ws/telemetry`;
+  }
+  const protocol = window.location.protocol === "https:" ? "wss" : "ws";
+  return `${protocol}://${window.location.host}/ws/telemetry`;
+}
 
 export function jobSocketUrl(jobId) {
   if (!jobId) return null;

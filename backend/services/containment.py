@@ -50,7 +50,9 @@ def _parse_json(value: str | None, fallback: Any) -> Any:
 
 
 def list_devices() -> list[dict[str, Any]]:
-    return db.query_all("SELECT * FROM devices ORDER BY id")
+    from . import devices as device_registry
+
+    return device_registry.list_devices()
 
 
 def list_events(limit: int = 100) -> list[dict[str, Any]]:
@@ -516,6 +518,53 @@ def pipeline_status() -> dict[str, Any]:
         "events": events,
         "latest_experiment": latest["id"] if latest else None,
     }
+
+
+def queue_event_from_telemetry(device_id: str, result: dict[str, Any], telemetry_event_id: str) -> dict[str, Any] | None:
+    """Record a containment event for a live telemetry anomaly (best effort)."""
+
+    severity = str(result.get("severity") or "none").lower()
+    if severity not in {"medium", "high", "critical"}:
+        return None
+    if not result.get("is_anomalous"):
+        return None
+    device = db.query_one("SELECT * FROM devices WHERE id = ?", (device_id,))
+    if not device:
+        return None
+    risk = {"medium": 0.5, "high": 0.75, "critical": 1.0}[severity]
+    action = "QUARANTINE" if severity == "critical" else ("RATE_LIMIT" if severity == "high" else "OBSERVE")
+    event_id = db.new_id("ce_")
+    now = db.utc_now()
+    record = {
+        "id": event_id,
+        "experiment_id": None,
+        "device_id": device_id,
+        "device_name": device.get("name"),
+        "action": action,
+        "severity": risk,
+        "risk": risk,
+        "confidence": float(result.get("score") or 0.0),
+        "status": "ACTIVE",
+        "reason": "Live telemetry anomaly",
+        "before_score": float(result.get("score") or 0.0),
+        "after_score": None,
+        "verification": None,
+        "verification_detail": None,
+        "created_at": now,
+        "verified_at": None,
+        "released_at": None,
+        "metadata_json": db.as_json(
+            {
+                "source": "telemetry",
+                "telemetry_event_id": telemetry_event_id,
+                "threshold": result.get("threshold"),
+                "contributions": result.get("contributions", {}),
+                "observations": result.get("observations"),
+            }
+        ),
+    }
+    db.insert("containment_events", record)
+    return record
 
 
 def status() -> dict[str, Any]:

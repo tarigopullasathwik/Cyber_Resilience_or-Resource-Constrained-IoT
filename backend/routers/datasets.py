@@ -11,13 +11,24 @@ from pydantic import BaseModel, Field
 
 from .. import jobs as job_registry
 from .. import settings
-from ..services import datasets
+from ..services import datasets, kaggle
 
 router = APIRouter(prefix="/api", tags=["datasets"])
 
 
 class TargetRequest(BaseModel):
     target_column: str = Field(min_length=1, max_length=256)
+
+
+class RolesRequest(BaseModel):
+    label: str | None = None
+    device_id: str | None = None
+    timestamp: str | None = None
+    source_ip: str | None = None
+    destination_ip: str | None = None
+    source_port: str | None = None
+    destination_port: str | None = None
+    protocol: str | None = None
 
 
 class KaggleImportRequest(BaseModel):
@@ -35,7 +46,10 @@ def upload_dataset(file: UploadFile = File(...)) -> dict[str, Any]:
     filename = file.filename or "upload.csv"
     suffix = Path(filename).suffix.lower()
     if suffix not in datasets.SUPPORTED_SUFFIXES:
-        raise HTTPException(status_code=415, detail="Only .csv and .parquet files are supported.")
+        raise HTTPException(
+            status_code=415,
+            detail="Unsupported file type. Upload .csv, .parquet, .json, .jsonl or .ndjson.",
+        )
     temporary_path: Path | None = None
     size = 0
     try:
@@ -78,6 +92,11 @@ def set_target(dataset_id: str, body: TargetRequest) -> dict[str, Any]:
     return datasets.set_target(dataset_id, body.target_column)
 
 
+@router.patch("/datasets/{dataset_id}/roles")
+def set_roles(dataset_id: str, body: RolesRequest) -> dict[str, Any]:
+    return datasets.set_roles(dataset_id, body.model_dump(exclude_unset=True))
+
+
 @router.delete("/datasets/{dataset_id}", status_code=204)
 def delete_dataset(dataset_id: str) -> None:
     datasets.delete_dataset(dataset_id)
@@ -93,18 +112,24 @@ def kaggle_presets() -> list[dict[str, str]]:
     return datasets.kaggle_presets()
 
 
+@router.post("/kaggle/verify")
+def kaggle_verify() -> dict[str, Any]:
+    """Check the backend's Kaggle credentials. Returns no secret material."""
+    return datasets.kaggle_verify()
+
+
 @router.post("/kaggle/import", status_code=202)
 def import_kaggle(body: KaggleImportRequest) -> dict[str, Any]:
     if not datasets.kaggle_status()["configured"]:
-        raise HTTPException(
-            status_code=400,
-            detail="Kaggle credentials are not configured on the backend. Set KAGGLE_USERNAME "
-                   "and KAGGLE_KEY, or upload a downloaded CSV/Parquet file.",
-        )
+        raise HTTPException(status_code=400, detail=datasets.kaggle_status()["hint"])
+    try:
+        slug = kaggle.validate_slug(body.slug)
+    except kaggle.KaggleError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     job = job_registry.jobs.submit(
         "kaggle_import",
-        lambda active: datasets.import_kaggle(body.slug, active),
-        meta={"slug": body.slug, "preset": body.preset},
+        lambda active: datasets.import_kaggle(slug, active),
+        meta={"slug": slug, "preset": body.preset},
     )
     return {"job": job.as_dict(), "message": "Kaggle import started."}
 

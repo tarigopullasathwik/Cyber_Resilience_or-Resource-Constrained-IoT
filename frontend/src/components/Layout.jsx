@@ -6,6 +6,7 @@ import {
   Cpu,
   Database,
   FileText,
+  Radio,
   FlaskConical,
   LayoutDashboard,
   Menu,
@@ -25,6 +26,7 @@ const NAV = [
       { to: "/threats", label: "Threat Intelligence", icon: Radar, title: "Threat Intelligence", description: "Benign, known-malicious and suspected-unknown traffic from held-out test predictions." },
       { to: "/containment", label: "Autonomous Containment", icon: ShieldCheck, title: "Autonomous Containment", description: "Closed-loop MONITOR → DETECT → ASSESS → CONTAIN → VERIFY → LEARN replay in a simulated fleet." },
       { to: "/resources", label: "Edge Resources", icon: Cpu, title: "Edge Resource Monitoring", description: "Measured host cost separated from the configurable simulated edge budget." },
+      { to: "/devices", label: "Devices & Telemetry", icon: Radio, title: "Device Registry & Live Telemetry", description: "Real device registry, telemetry ingestion, streaming detection and WebSocket updates." },
     ],
   },
   {

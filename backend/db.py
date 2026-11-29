@@ -14,20 +14,10 @@ from typing import Any, Iterable
 
 from . import settings
 
-DEVICE_SEED: tuple[dict[str, Any], ...] = (
-    {"id": "D-01", "name": "Perimeter Camera", "ip": "10.20.0.11", "type": "IP camera", "criticality": "high"},
-    {"id": "D-02", "name": "HVAC Thermostat", "ip": "10.20.0.12", "type": "Thermostat", "criticality": "medium"},
-    {"id": "D-03", "name": "Cold Storage Plug", "ip": "10.20.0.13", "type": "Smart plug", "criticality": "low"},
-    {"id": "D-04", "name": "Lab Door Lock", "ip": "10.20.0.14", "type": "Door lock", "criticality": "critical"},
-    {"id": "D-05", "name": "Energy Meter A", "ip": "10.20.0.15", "type": "Smart meter", "criticality": "high"},
-    {"id": "D-06", "name": "Wearable Gateway", "ip": "10.20.0.16", "type": "Wearable", "criticality": "high"},
-    {"id": "D-07", "name": "Assembly PLC", "ip": "10.20.0.17", "type": "Industrial PLC", "criticality": "critical"},
-    {"id": "D-08", "name": "Reception Assistant", "ip": "10.20.0.18", "type": "Voice assistant", "criticality": "medium"},
-    {"id": "D-09", "name": "Zone Light Hub", "ip": "10.20.0.19", "type": "Light controller", "criticality": "low"},
-    {"id": "D-10", "name": "Irrigation Node", "ip": "10.20.0.20", "type": "Irrigation sensor", "criticality": "medium"},
-    {"id": "D-11", "name": "Firmware Mirror", "ip": "10.20.0.21", "type": "Edge cache", "criticality": "high"},
-    {"id": "D-12", "name": "Backup Gateway", "ip": "10.20.0.22", "type": "Gateway", "criticality": "critical"},
-)
+#: Devices that older versions inserted automatically. They were never backed by
+#: real telemetry, so the registry migration removes them instead of presenting a
+#: fabricated fleet.
+LEGACY_SEEDED_DEVICE_IDS: tuple[str, ...] = tuple(f"D-{index:02d}" for index in range(1, 13))
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS datasets (
@@ -120,15 +110,40 @@ CREATE TABLE IF NOT EXISTS containment_events (
 CREATE TABLE IF NOT EXISTS devices (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
-    ip TEXT NOT NULL,
-    type TEXT NOT NULL,
-    criticality TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'ACTIVE',
+    ip TEXT,
+    type TEXT NOT NULL DEFAULT 'unknown',
+    criticality TEXT NOT NULL DEFAULT 'medium',
+    status TEXT NOT NULL DEFAULT 'UNKNOWN',
     policy_level INTEGER NOT NULL DEFAULT 0,
     last_action TEXT,
     last_seen TEXT,
-    baseline_json TEXT NOT NULL DEFAULT '{}'
+    baseline_json TEXT NOT NULL DEFAULT '{}',
+    first_seen TEXT,
+    source TEXT NOT NULL DEFAULT 'registry',
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    risk_score REAL NOT NULL DEFAULT 0,
+    telemetry_count INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS telemetry_events (
+    id TEXT PRIMARY KEY,
+    device_id TEXT NOT NULL,
+    received_at TEXT NOT NULL,
+    device_timestamp TEXT,
+    source TEXT NOT NULL DEFAULT 'http',
+    features_json TEXT NOT NULL DEFAULT '{}',
+    score REAL,
+    stat_score REAL,
+    if_score REAL,
+    threshold REAL,
+    severity TEXT,
+    is_anomalous INTEGER NOT NULL DEFAULT 0,
+    quarantined INTEGER NOT NULL DEFAULT 0,
+    metadata_json TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE INDEX IF NOT EXISTS idx_telemetry_device_time
+    ON telemetry_events (device_id, received_at DESC);
 
 CREATE TABLE IF NOT EXISTS reports (
     id TEXT PRIMARY KEY,
@@ -165,19 +180,38 @@ def connect() -> sqlite3.Connection:
     return conn
 
 
+def _ensure_column(conn: sqlite3.Connection, table: str, column: str, ddl: str) -> None:
+    columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+    if column not in columns:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Additive migrations for databases created by earlier versions."""
+    _ensure_column(conn, "datasets", "roles_json", "TEXT NOT NULL DEFAULT '{}'")
+    _ensure_column(conn, "datasets", "numeric_stats_json", "TEXT NOT NULL DEFAULT '{}'")
+    _ensure_column(conn, "datasets", "categorical_json", "TEXT NOT NULL DEFAULT '{}'")
+    _ensure_column(conn, "datasets", "validation_json", "TEXT NOT NULL DEFAULT '{}'")
+    _ensure_column(conn, "preprocess_runs", "labelled", "INTEGER NOT NULL DEFAULT 1")
+    _ensure_column(conn, "devices", "first_seen", "TEXT")
+    _ensure_column(conn, "devices", "source", "TEXT NOT NULL DEFAULT 'registry'")
+    _ensure_column(conn, "devices", "metadata_json", "TEXT NOT NULL DEFAULT '{}'")
+    _ensure_column(conn, "devices", "risk_score", "REAL NOT NULL DEFAULT 0")
+    _ensure_column(conn, "devices", "telemetry_count", "INTEGER NOT NULL DEFAULT 0")
+    # Remove the fabricated fleet inserted by earlier versions. Devices with real
+    # telemetry already have telemetry_count > 0 and are kept.
+    placeholders = ", ".join("?" for _ in LEGACY_SEEDED_DEVICE_IDS)
+    conn.execute(
+        f"DELETE FROM devices WHERE id IN ({placeholders}) AND COALESCE(telemetry_count, 0) = 0",
+        LEGACY_SEEDED_DEVICE_IDS,
+    )
+
+
 def init_db() -> None:
     settings.DATA_DIR.mkdir(parents=True, exist_ok=True)
     with connect() as conn:
         conn.executescript(SCHEMA)
-        existing = {row["id"] for row in conn.execute("SELECT id FROM devices")}
-        for device in DEVICE_SEED:
-            if device["id"] not in existing:
-                conn.execute(
-                    "INSERT INTO devices (id, name, ip, type, criticality, status, policy_level, last_seen)"
-                    " VALUES (?, ?, ?, ?, ?, 'ACTIVE', 0, ?)",
-                    (device["id"], device["name"], device["ip"], device["type"],
-                     device["criticality"], utc_now()),
-                )
+        _migrate(conn)
         conn.commit()
 
 

@@ -329,6 +329,35 @@ def _evaluate(
     return {"metrics": metrics, "curves": curves, "per_class": per_class, "per_family": per_family}
 
 
+def _evaluate_unsupervised(scores: np.ndarray, threshold: float) -> dict[str, Any]:
+    """Anomaly statistics for datasets without ground-truth labels.
+
+    Deliberately reports **no** accuracy, precision, recall, F1 or ROC-AUC: those
+    require labels, and inventing them would misrepresent the result.
+    """
+
+    scores = np.asarray(scores, dtype=float)
+    flagged = scores >= threshold
+    metrics = {
+        "evaluation": "unsupervised",
+        "labels_available": False,
+        "threshold": _finite(threshold),
+        "n_test": int(len(scores)),
+        "flagged": int(flagged.sum()),
+        "flag_rate": _finite(flagged.mean()) if len(scores) else None,
+        "score_mean": _finite(scores.mean()) if len(scores) else None,
+        "score_median": _finite(np.median(scores)) if len(scores) else None,
+        "score_p95": _finite(np.percentile(scores, 95)) if len(scores) else None,
+        "score_p99": _finite(np.percentile(scores, 99)) if len(scores) else None,
+        "score_max": _finite(scores.max()) if len(scores) else None,
+        "note": (
+            "No labels were available, so only unsupervised anomaly statistics are "
+            "reported. Accuracy, precision, recall, F1 and ROC-AUC are not defined."
+        ),
+    }
+    return {"metrics": metrics, "curves": {}, "per_class": [], "per_family": []}
+
+
 def _feature_importance(model: Any, feature_names: list[str]) -> list[dict[str, Any]]:
     values = None
     if hasattr(model, "feature_importances_"):
@@ -475,6 +504,13 @@ def run_experiment(experiment_id: str, job: Job) -> dict[str, Any]:
     params = db.parse_json(row["params_json"], {})
     random_state = int(params.get("random_state", 42))
     supervised = spec["family"] == "supervised"
+    labelled = bool(artifact_meta.get("labelled", True))
+    if supervised and not labelled:
+        raise ValueError(
+            "This preprocessing run has no label column, so a supervised classifier cannot "
+            "be trained or scored. Choose an anomaly detector, or select a target label and "
+            "re-run preprocessing."
+        )
 
     db.update("experiments", experiment_id, {"status": "running", "progress": 0.04,
                                              "message": "Loading preprocessed splits"})
@@ -499,7 +535,9 @@ def run_experiment(experiment_id: str, job: Job) -> dict[str, Any]:
     else:
         X_train_all = train[all_features].to_numpy(dtype=np.float32)
         y_train_all = train["__target_binary"].to_numpy(dtype=int)
-        X_train = X_train_all[y_train_all == 0]
+        # With ground truth, anomaly detectors fit on benign rows only. Without
+        # labels every training row is treated as reference behaviour.
+        X_train = X_train_all[y_train_all == 0] if labelled else X_train_all
         X_val_all = val[all_features].to_numpy(dtype=np.float32)
         y_val_all = val["__target_binary"].to_numpy(dtype=int)
         X_test = test[all_features].to_numpy(dtype=np.float32)
@@ -542,7 +580,7 @@ def run_experiment(experiment_id: str, job: Job) -> dict[str, Any]:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             model.fit(X_fit)
-        benign_val_mask = y_val_all == 0
+        benign_val_mask = y_val_all == 0 if labelled else np.ones(len(y_val_all), dtype=bool)
         ref = X_val_all[benign_val_mask] if benign_val_mask.sum() >= 20 else X_fit
         raw_ref = _raw_scores(model, ref)
         lo = float(np.percentile(raw_ref, 1))
@@ -565,7 +603,10 @@ def run_experiment(experiment_id: str, job: Job) -> dict[str, Any]:
     job.update(0.68, "Evaluating on the held-out test split")
     scores_val = score_features(X_val_all)
     scores_test = score_features(X_test)
-    evaluation = _evaluate(y_test, scores_test, threshold, family_test)
+    if not labelled:
+        evaluation = _evaluate_unsupervised(scores_test, threshold)
+    else:
+        evaluation = _evaluate(y_test, scores_test, threshold, family_test)
 
     job.update(0.78, "Measuring inference latency")
     latency = _measure_latency(score_features, X_test)
@@ -578,6 +619,7 @@ def run_experiment(experiment_id: str, job: Job) -> dict[str, Any]:
             "model": model,
             "model_name": model_name,
             "family": spec["family"],
+            "labelled": labelled,
             "feature_names": all_features,
             "threshold": threshold,
             "score_kind": score_kind,
@@ -612,6 +654,8 @@ def run_experiment(experiment_id: str, job: Job) -> dict[str, Any]:
             "model": model_name,
             "model_label": spec["label"],
             "model_family": spec["family"],
+            "labelled": labelled,
+            "evaluation": "labelled" if labelled else "unsupervised",
             "threshold": threshold,
             "score_kind": score_kind,
             "training_seconds": round(wall_seconds, 3),
